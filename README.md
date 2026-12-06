@@ -27,6 +27,14 @@ python -m pip install py-packman
 - **Browser app:** see the [Streamlit guide](https://py-packman.readthedocs.io/en/latest/tutorials/streamlit.html)
   for hinge prediction, hdANM, packing entropy, and Docker instructions.
 
+To run the Streamlit app from a source checkout, install its optional
+dependencies and start it with:
+
+```console
+python -m pip install -r requirements-streamlit.txt
+streamlit run "additional codes/streamlit_app.py"
+```
+
 ## Documentation and support
 
 Browse the [documentation](https://py-packman.readthedocs.io/en/latest/),

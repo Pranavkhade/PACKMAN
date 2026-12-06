@@ -18,6 +18,7 @@ Authors:
 
 import numpy
 import logging
+import os
 from typing import List
 
 from .protein import Protein
@@ -468,15 +469,11 @@ def load_structure(filename: str, ftype: str= None) -> Protein:
     Returns:
         ref:`packman.molecule.Protein`: Protein object containing all the information about the Protein
     """
-    possible_ftype = None
-    try:
-        possible_ftype = filename.split('.')[1]
-        if(possible_ftype == 'cif' or possible_ftype == 'pdb'):
-            ftype = possible_ftype
-    except:
-        None
+    possible_ftype = os.path.splitext(filename)[1].lower().lstrip('.')
+    if possible_ftype in ('cif', 'pdb'):
+        ftype = possible_ftype
     
-    if(possible_ftype is None and ftype is None):
+    if(not possible_ftype and ftype is None):
         logging.warning('Please provide appropriate "ftype" argument. (cif/pdb).')
         return
     
