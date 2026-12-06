@@ -1,0 +1,6 @@
+-e .
+streamlit>=1.56
+altair>=5
+pandas
+py3Dmol
+stmol

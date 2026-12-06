@@ -113,22 +113,19 @@ class Protein():
         Args:
             filename (str): Name of the output file user wishes to assign.
         """
-        open(filename, 'w').write('')
-        fh=open(filename, 'a')
-        #Annotations
-        try:
-            for i in self.get_data():
-                fh.write(i+'\n')
-        except:
-            None
-        #Atoms part
-        for num_,_ in enumerate(self):
-            fh.write("Model\t"+str(num_)+'\n')
-            for i in _.get_atoms():
-                fh.write("ATOM  %5s %-4s %3s %1s%4s    %8s%8s%8s%6s%6s         %-4s%2s%2s\n"%(i.get_id(), i.get_name(), i.get_parent().get_name(), i.get_parent().get_parent().get_id(), i.get_parent().get_id(), around(i.get_location()[0],decimals=3).real, around(i.get_location()[1],decimals=3).real, around(i.get_location()[2],decimals=3).real, i.get_occupancy(), round(i.get_bfactor(),2), '', i.get_element(), ''))
-            fh.write("ENDMDL\n")
-        fh.flush()
-        fh.close()
+        with open(filename, 'w') as fh:
+            #Annotations
+            try:
+                for i in self.get_data():
+                    fh.write(i+'\n')
+            except:
+                None
+            #Atoms part
+            for num_,_ in enumerate(self):
+                fh.write("Model\t"+str(num_)+'\n')
+                for i in _.get_atoms():
+                    fh.write("ATOM  %5s %-4s %3s %1s%4s    %8s%8s%8s%6s%6s         %-4s%2s%2s\n"%(i.get_id(), i.get_name(), i.get_parent().get_name(), i.get_parent().get_parent().get_id(), i.get_parent().get_id(), around(i.get_location()[0],decimals=3).real, around(i.get_location()[1],decimals=3).real, around(i.get_location()[2],decimals=3).real, i.get_occupancy(), round(i.get_bfactor(),2), '', i.get_element(), ''))
+                fh.write("ENDMDL\n")
         return True
     
     def write_cif(self, filename: str) -> Union[bool, None]:
@@ -137,42 +134,39 @@ class Protein():
         Args:
             filename (str): Name of the output file user wishes to assign.
         """
-        #Annotations
-        open(filename, 'w').write('data_' + filename + '\n#\n')
-        fh=open(filename, 'a')
-        if(self.__Data is not None):
-            
-            #To check what was the input format so that annotation can be written accordingly (currently only supports PDB an mmCIF) | if first line has '#' or '_', it is assumed to be mmCIF file; PDB otherwise.
-            input_ftype = None
-            first_characters_of_annotations = [i[0] for i in self.__Data if i != '']
-            if('#' in first_characters_of_annotations and '_' in first_characters_of_annotations):
-                input_ftype = 'cif'
-            else:
-                input_ftype = 'pdb'
-            
-            for numi,i in enumerate(self.__Data):
-                try:
-                    if(input_ftype=='cif'):
-                        fh.write(i+'\n')
-                    elif(input_ftype=='pdb'):
-                        fh.write( '_annotation_index_'+str(numi)+' "'+i+'"\n' )
-                except:
-                    None
-        fh.write('#\nloop_\n')
-        #'_atom_site.group_PDB', '_atom_site.id', '_atom_site.type_symbol', '_atom_site.label_atom_id', '_atom_site.label_alt_id', '_atom_site.label_comp_id', '_atom_site.label_asym_id', '_atom_site.label_entity_id', '_atom_site.label_seq_id', '_atom_site.pdbx_PDB_ins_code', '_atom_site.Cartn_x', '_atom_site.Cartn_y', '_atom_site.Cartn_z', '_atom_site.occupancy', '_atom_site.B_iso_or_equiv', '_atom_site.pdbx_formal_charge', '_atom_site.auth_seq_id', '_atom_site.auth_comp_id', '_atom_site.auth_asym_id', '_atom_site.auth_atom_id', '_atom_site.pdbx_PDB_model_num'
-        cols = ['_atom_site.group_PDB', '_atom_site.id', '_atom_site.type_symbol', '_atom_site.label_atom_id', '_atom_site.label_alt_id', '_atom_site.label_comp_id', '_atom_site.label_asym_id', '_atom_site.label_entity_id', '_atom_site.label_seq_id', '_atom_site.pdbx_PDB_ins_code', '_atom_site.Cartn_x', '_atom_site.Cartn_y', '_atom_site.Cartn_z', '_atom_site.occupancy', '_atom_site.B_iso_or_equiv', '_atom_site.pdbx_formal_charge', '_atom_site.auth_seq_id', '_atom_site.auth_comp_id', '_atom_site.auth_asym_id', '_atom_site.auth_atom_id', '_atom_site.pdbx_PDB_model_num']
+        with open(filename, 'w') as fh:
+            #Annotations
+            fh.write('data_' + filename + '\n#\n')
+            if(self.__Data is not None):
 
-        for i in cols:
-            fh.write(i + '\n')
-        
-        for num_,_ in enumerate(self):
-            for i in _.get_atoms():
-                local_charge = i.get_charge()
-                if(i.get_charge() == '  '): local_charge = '?'
-                fh.write("ATOM\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n"%( i.get_id(), i.get_element(), i.get_name(), '.' , i.get_parent().get_name(), i.get_parent().get_parent().get_id() , '1', i.get_parent().get_id(), '?', around(i.get_location()[0],decimals=3).real, around(i.get_location()[1],decimals=3).real, around(i.get_location()[2],decimals=3).real, i.get_occupancy(), round(i.get_bfactor(),2), local_charge, i.get_parent().get_id(), i.get_parent().get_name(), i.get_parent().get_parent().get_id(), i.get_name(), num_+1  ) )
-        
-        fh.flush()
-        fh.close()
+                #To check what was the input format so that annotation can be written accordingly (currently only supports PDB an mmCIF) | if first line has '#' or '_', it is assumed to be mmCIF file; PDB otherwise.
+                input_ftype = None
+                first_characters_of_annotations = [i[0] for i in self.__Data if i != '']
+                if('#' in first_characters_of_annotations and '_' in first_characters_of_annotations):
+                    input_ftype = 'cif'
+                else:
+                    input_ftype = 'pdb'
+
+                for numi,i in enumerate(self.__Data):
+                    try:
+                        if(input_ftype=='cif'):
+                            fh.write(i+'\n')
+                        elif(input_ftype=='pdb'):
+                            fh.write( '_annotation_index_'+str(numi)+' "'+i+'"\n' )
+                    except:
+                        None
+            fh.write('#\nloop_\n')
+            #'_atom_site.group_PDB', '_atom_site.id', '_atom_site.type_symbol', '_atom_site.label_atom_id', '_atom_site.label_alt_id', '_atom_site.label_comp_id', '_atom_site.label_asym_id', '_atom_site.label_entity_id', '_atom_site.label_seq_id', '_atom_site.pdbx_PDB_ins_code', '_atom_site.Cartn_x', '_atom_site.Cartn_y', '_atom_site.Cartn_z', '_atom_site.occupancy', '_atom_site.B_iso_or_equiv', '_atom_site.pdbx_formal_charge', '_atom_site.auth_seq_id', '_atom_site.auth_comp_id', '_atom_site.auth_asym_id', '_atom_site.auth_atom_id', '_atom_site.pdbx_PDB_model_num'
+            cols = ['_atom_site.group_PDB', '_atom_site.id', '_atom_site.type_symbol', '_atom_site.label_atom_id', '_atom_site.label_alt_id', '_atom_site.label_comp_id', '_atom_site.label_asym_id', '_atom_site.label_entity_id', '_atom_site.label_seq_id', '_atom_site.pdbx_PDB_ins_code', '_atom_site.Cartn_x', '_atom_site.Cartn_y', '_atom_site.Cartn_z', '_atom_site.occupancy', '_atom_site.B_iso_or_equiv', '_atom_site.pdbx_formal_charge', '_atom_site.auth_seq_id', '_atom_site.auth_comp_id', '_atom_site.auth_asym_id', '_atom_site.auth_atom_id', '_atom_site.pdbx_PDB_model_num']
+
+            for i in cols:
+                fh.write(i + '\n')
+            
+            for num_,_ in enumerate(self):
+                for i in _.get_atoms():
+                    local_charge = i.get_charge()
+                    if(i.get_charge() == '  '): local_charge = '?'
+                    fh.write("ATOM\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n"%( i.get_id(), i.get_element(), i.get_name(), '.' , i.get_parent().get_name(), i.get_parent().get_parent().get_id() , '1', i.get_parent().get_id(), '?', around(i.get_location()[0],decimals=3).real, around(i.get_location()[1],decimals=3).real, around(i.get_location()[2],decimals=3).real, i.get_occupancy(), round(i.get_bfactor(),2), local_charge, i.get_parent().get_id(), i.get_parent().get_name(), i.get_parent().get_parent().get_id(), i.get_name(), num_+1  ) )
 
         return True
     

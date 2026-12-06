@@ -14,12 +14,14 @@ Authors:
 """
 
 import streamlit as st
+import altair as alt
+import hashlib
 import numpy as np
 import os
 import tempfile
 import logging
 from pathlib import Path
-from io import StringIO
+import pandas as pd
 
 # PACKMAN imports
 from packman import molecule
@@ -46,6 +48,28 @@ logger = logging.getLogger(__name__)
 
 # Global variables
 hinge_colors = ['red', 'orange', 'yellow', 'green', 'blue', 'purple', 'cyan', 'magenta']
+standard_amino_acids = (
+    ("ALA", "Alanine"),
+    ("ARG", "Arginine"),
+    ("ASN", "Asparagine"),
+    ("ASP", "Aspartic acid"),
+    ("CYS", "Cysteine"),
+    ("GLN", "Glutamine"),
+    ("GLU", "Glutamic acid"),
+    ("GLY", "Glycine"),
+    ("HIS", "Histidine"),
+    ("ILE", "Isoleucine"),
+    ("LEU", "Leucine"),
+    ("LYS", "Lysine"),
+    ("MET", "Methionine"),
+    ("PHE", "Phenylalanine"),
+    ("PRO", "Proline"),
+    ("SER", "Serine"),
+    ("THR", "Threonine"),
+    ("TRP", "Tryptophan"),
+    ("TYR", "Tyrosine"),
+    ("VAL", "Valine"),
+)
 
 # Get PACKMAN version
 def get_version():
@@ -53,8 +77,137 @@ def get_version():
     try:
         import packman
         return packman.__version__
-    except:
+    except ImportError:
         return "Unknown"
+
+
+def clear_session_keys(keys):
+    for key in keys:
+        value = st.session_state.pop(key, None)
+        if isinstance(value, dict):
+            temporary_directory = value.get("temporary_directory")
+            if temporary_directory is not None:
+                temporary_directory.cleanup()
+        elif callable(getattr(value, "cleanup", None)):
+            value.cleanup()
+
+
+def clear_upload_cache_if_present(cache_key, invalidated_keys=()):
+    if cache_key in st.session_state:
+        clear_session_keys((cache_key, *invalidated_keys))
+
+
+def save_uploaded_file(uploaded_file, cache_key, invalidated_keys=()):
+    if uploaded_file is None:
+        clear_upload_cache_if_present(cache_key, invalidated_keys)
+        return None
+
+    content = uploaded_file.getvalue()
+    digest = hashlib.sha256(content).hexdigest()
+    filename = Path(uploaded_file.name).name
+    cached = st.session_state.get(cache_key)
+    if (
+        cached is not None
+        and cached["digest"] == digest
+        and cached["filename"] == filename
+        and Path(cached["path"]).is_file()
+    ):
+        return cached["path"]
+
+    clear_session_keys((cache_key, *invalidated_keys))
+    temporary_directory = tempfile.TemporaryDirectory(prefix="packman_upload_")
+    if not filename:
+        temporary_directory.cleanup()
+        raise ValueError("The uploaded file must have a filename.")
+
+    file_path = Path(temporary_directory.name) / filename
+    file_path.write_bytes(content)
+    st.session_state[cache_key] = {
+        "digest": digest,
+        "filename": filename,
+        "path": str(file_path),
+        "temporary_directory": temporary_directory,
+    }
+    return str(file_path)
+
+
+def invalidate_results_on_input_change(signature_key, signature, result_keys):
+    previous_signature = st.session_state.get(signature_key)
+    if previous_signature != signature:
+        clear_session_keys(result_keys)
+    st.session_state[signature_key] = signature
+
+
+def download_structure_to_session(pdb_id, cache_key):
+    normalized_id = pdb_id.strip().upper()
+    if not normalized_id or not normalized_id.isalnum():
+        raise ValueError("Enter a valid alphanumeric PDB ID.")
+
+    cached = st.session_state.get(cache_key)
+    if (
+        cached is not None
+        and cached["pdb_id"] == normalized_id
+        and Path(cached["path"]).is_file()
+    ):
+        return cached["path"]
+
+    clear_session_keys((cache_key,))
+    temporary_directory = tempfile.TemporaryDirectory(prefix="packman_structure_")
+    save_path = Path(temporary_directory.name) / (normalized_id + ".cif")
+    try:
+        molecule.download_structure(
+            normalized_id,
+            save_name=str(save_path.with_suffix("")),
+            ftype="cif",
+        )
+        if not save_path.is_file():
+            raise FileNotFoundError("The structure download did not create a CIF file.")
+    except Exception:
+        temporary_directory.cleanup()
+        raise
+
+    st.session_state[cache_key] = {
+        "pdb_id": normalized_id,
+        "path": str(save_path),
+        "temporary_directory": temporary_directory,
+    }
+    return str(save_path)
+
+
+def get_session_temporary_directory(cache_key):
+    temporary_directory = st.session_state.get(cache_key)
+    if (
+        temporary_directory is None
+        or not Path(temporary_directory.name).is_dir()
+    ):
+        clear_session_keys((cache_key,))
+        temporary_directory = tempfile.TemporaryDirectory(
+            prefix="packman_session_"
+        )
+        st.session_state[cache_key] = temporary_directory
+    return Path(temporary_directory.name)
+
+
+def load_structure_input(input_type, source_path, download_cache_key):
+    """Load an uploaded structure or fetch a structure by PDB ID."""
+    if not source_path:
+        raise ValueError("Upload a structure file or enter a PDB ID.")
+
+    if input_type == "PDB ID":
+        pdb_id = source_path.strip()
+        if Path(pdb_id).suffix.lower() in (".cif", ".pdb"):
+            pdb_id = Path(pdb_id).stem
+        source_path = download_structure_to_session(pdb_id, download_cache_key)
+
+    file_type = Path(source_path).suffix.lstrip(".").lower()
+    if file_type not in ("pdb", "cif"):
+        raise ValueError("Structure files must have a .pdb or .cif extension.")
+
+    structure = molecule.load_structure(source_path, ftype=file_type)
+    if structure is None:
+        raise ValueError(f"Could not load structure: {source_path}")
+    return structure, source_path
+
 
 # Custom CSS
 st.markdown("""
@@ -113,45 +266,41 @@ def render_protein_with_hinges(pdb_path, hinge_residues, chain_id=None):
         stmol.showmol(view, height=600, width=800)
         
     except Exception as e:
+        logger.exception("Could not render structure")
         st.error(f"Error rendering structure: {str(e)}")
 
 def render_generated_movie(cif_file):
     """Render generated movie from hdANM"""
-    
-    mol = molecule.load_cif(cif_file)
-
-    # save individual frames as cif files and add slider to select frame
-    all_files = []
-    for numi,i in enumerate(*mol.get_models()):
-        frame = molecule.Protein(str(numi), [i])
-        frame.write_pdb(f"frame_{numi}.pdb")
-        all_files.append(f"frame_{numi}.pdb")
-
     try:
-        view = py3Dmol.view(width=800, height=600)
+        mol = molecule.load_cif(cif_file)
+        if mol is None:
+            raise ValueError(f"Could not load generated movie: {cif_file}")
 
         all_models = ""
-        for numf, f in enumerate(all_files):
-            with open(f, 'r') as file:
-                local_file_content = file.read()
-                local_file_content = local_file_content.replace("Model\t0\n", f"MODEL {numf}\n")
-                all_models += local_file_content
-                #st.info(local_file_content.split('\n')[0])
-        all_models += "END\n"  # End of PDB file
+        with tempfile.TemporaryDirectory(prefix="packman_movie_frames_") as frame_directory:
+            models = next(mol.get_models())
+            for frame_number, model in enumerate(models):
+                frame = molecule.Protein(str(frame_number), [model])
+                frame_path = Path(frame_directory) / f"frame_{frame_number}.pdb"
+                frame.write_pdb(str(frame_path))
+                with open(frame_path, "r") as frame_file:
+                    frame_content = frame_file.read()
+                frame_content = frame_content.replace(
+                    "Model\t0\n",
+                    f"MODEL {frame_number}\n",
+                )
+                all_models += frame_content
+            all_models += "END\n"
 
-        # save file
-        with open("movie_frames.pdb", 'w') as f:
-            f.write(all_models)
-    
+        view = py3Dmol.view(width=800, height=600)
         view.addModelsAsFrames(all_models, 'pdb')
-        
         view.setStyle({}, {'cartoon': {'color': 'spectrum'}})
-
         view.zoomTo()
         view.animate({'loop': 'forward', 'interval': 50})
         stmol.showmol(view, height=600, width=800)
 
     except Exception as e:
+        logger.exception("Could not render generated movie")
         st.error(f"Error rendering movie: {str(e)}")
 
 
@@ -160,15 +309,28 @@ def scan_alpha_hinge_prediction(backbone_atoms, alpha_start, alpha_stop, step_si
     Scan alpha values for hinge prediction.
     Uses the ScanAlpha algorithm to identify robust hinges.
     """
+    if not backbone_atoms:
+        raise ValueError("No backbone atoms were found for the selected chain.")
+    if alpha_start >= alpha_stop:
+        raise ValueError("Alpha End must be greater than Alpha Start.")
+    if step_size <= 0:
+        raise ValueError("Alpha Step must be greater than zero.")
+
     chain_id = backbone_atoms[0].get_parent().get_parent().get_id()
     
     # Scan through alpha values
     for alpha_val in np.arange(alpha_start, alpha_stop, step_size):
         alpha_val = np.around(alpha_val, decimals=1)
-        try:
-            predict_hinge(backbone_atoms, Alpha=alpha_val, outputfile=open(os.devnull, 'w'))
-        except:
-            continue
+        with open(os.devnull, "w") as output_file:
+            try:
+                predict_hinge(backbone_atoms, Alpha=alpha_val, outputfile=output_file)
+            except Exception:
+                logger.debug(
+                    "Hinge prediction failed for chain %s at alpha %.1f",
+                    chain_id,
+                    alpha_val,
+                    exc_info=True,
+                )
     
     hinges = backbone_atoms[0].get_parent().get_parent().get_hinges()
     
@@ -256,23 +418,45 @@ def page_hinge_prediction():
     """)
     
     col1, col2 = st.columns([2, 1])
+    hinge_result_keys = (
+        "hinge_results",
+        "hinge_residues",
+        "hinge_pdb_path",
+        "hinge_chain_lengths",
+    )
     
     with col1:
         st.subheader("Input Settings")
         
         # File upload or PDB ID
-        input_type = st.radio("Select input method:", ["Upload PDB", "PDB ID"])
+        input_type = st.radio(
+            "Select input method:",
+            ["Upload PDB", "PDB ID"],
+            key="hinge_input",
+        )
         
         if input_type == "Upload PDB":
-            uploaded_file = st.file_uploader("Choose a PDB/CIF file", type=["pdb", "cif"])
-            if uploaded_file:
-                pdb_path = uploaded_file.name
-                file_extension = os.path.splitext(uploaded_file.name)[1].lower()
-                with tempfile.NamedTemporaryFile(delete=False, suffix=f"{file_extension}") as f:
-                    f.write(uploaded_file.read())
-                    pdb_path = f.name
+            clear_session_keys(("hinge_structure_download",))
+            uploaded_file = st.file_uploader(
+                "Choose a PDB/CIF file",
+                type=["pdb", "cif"],
+                key="hinge_file",
+            )
+            pdb_path = save_uploaded_file(
+                uploaded_file,
+                "hinge_structure_upload",
+                hinge_result_keys,
+            )
         else:
-            pdb_id = st.text_input("Enter PDB ID (e.g., 1EXR):", value="1EXR")
+            clear_upload_cache_if_present(
+                "hinge_structure_upload",
+                hinge_result_keys,
+            )
+            pdb_id = st.text_input(
+                "Enter PDB ID (e.g., 1EXR):",
+                value="1EXR",
+                key="hinge_pdb_id",
+            )
             pdb_path = pdb_id
         
     
@@ -283,27 +467,25 @@ def page_hinge_prediction():
         alpha_step = st.number_input("Alpha Step:", min_value=0.01, max_value=1.0, value=0.5, step=0.1)
     
     chain_id = st.text_input("Chain ID (leave empty for all chains):", value="")
+    invalidate_results_on_input_change(
+        "hinge_input_signature",
+        (input_type, pdb_path, chain_id, alpha_start, alpha_end, alpha_step),
+        hinge_result_keys,
+    )
     
-    if st.button("Run Hinge Prediction", type="primary", use_container_width=True):
+    if st.button("Run Hinge Prediction", type="primary", width="stretch"):
+        clear_session_keys(hinge_result_keys)
         try:
+            if alpha_start >= alpha_end:
+                raise ValueError("Alpha End must be greater than Alpha Start.")
+            if alpha_step <= 0:
+                raise ValueError("Alpha Step must be greater than zero.")
             with st.spinner("Loading structure..."):
-                try:
-                    mol = molecule.load_structure(pdb_path)
-                except:
-                    st.info("Downloading structure from PDB...")
-                    try:
-                        if input_type == "PDB ID":
-                            molecule.download_structure(pdb_path, ftype='cif')
-                            mol = molecule.load_structure(f"{pdb_path}.cif")
-                        else:
-                            mol = molecule.load_structure(pdb_path + '.cif')
-                    except:
-                        try:
-                            molecule.download_structure(pdb_path, ftype='pdb')
-                            mol = molecule.load_structure(f"{pdb_path}.pdb")
-                        except Exception as e:
-                            st.error(f"Could not load structure: {str(e)}")
-                            return
+                mol, pdb_path = load_structure_input(
+                    input_type,
+                    pdb_path,
+                    "hinge_structure_download",
+                )
             
             st.success("Structure loaded successfully!")
             
@@ -331,6 +513,7 @@ def page_hinge_prediction():
                         hinge_residues.append((hinge_res[0], hinge_res[-1]))
                 except Exception as e:
                     st.error(f"Error processing chain {chain_id}: {str(e)}")
+                    logger.exception("Hinge prediction failed for chain %s", chain_id)
                     return
             else:
                 st.info("Processing all chains...")
@@ -352,8 +535,21 @@ def page_hinge_prediction():
                                 'color': hinge_colors[len(all_hinges_data) % len(hinge_colors)]
                             })
                             hinge_residues.append((hinge_res[0], hinge_res[-1]))
-                    except:
+                    except Exception as e:
+                        logger.warning(
+                            "Skipping chain %s after hinge prediction error: %s",
+                            ch.get_id(),
+                            e,
+                            exc_info=True,
+                        )
+                        st.warning(f"Could not process chain {ch.get_id()}: {e}")
                         continue
+
+            chain_lengths = {}
+            for chain in mol[0].get_chains():
+                residue_ids = [residue.get_id() for residue in chain.get_residues()]
+                if residue_ids:
+                    chain_lengths[chain.get_id()] = max(residue_ids)
 
             # Display results and save to session state
             if all_hinges_data:
@@ -363,9 +559,13 @@ def page_hinge_prediction():
                 st.session_state['hinge_results'] = all_hinges_data
                 st.session_state['hinge_residues'] = hinge_residues
                 st.session_state['hinge_pdb_path'] = pdb_path
+                st.session_state['hinge_chain_lengths'] = chain_lengths
             else:
                 st.warning("No hinges detected with the given parameters. Try adjusting the alpha values.")
         
+        except ValueError as e:
+            st.error(f"Invalid hinge prediction input: {e}")
+            logger.warning("Invalid hinge prediction input: %s", e)
         except Exception as e:
             st.error(f"Error during analysis: {str(e)}")
             logger.exception("Hinge prediction error")
@@ -394,21 +594,13 @@ def page_hinge_prediction():
         # Select hinge numbers to download in .hng file
         selected_hinge_ids = st.multiselect("Select hinges to download:", [h['ID'] for h in all_hinges_data], key="hinge_ids")
 
-        # chain lengths for .hng file
-        chain_lengths = {}
-        
-        if( os.path.splitext(pdb_path)[-1] == '' ):
-            mol = molecule.load_structure(pdb_path + '.cif')
-        else:
-            mol = molecule.load_structure(pdb_path)
-            
-        for ch in mol[0].get_chains():
-            try:
-                chain_lengths[ch.get_id()] = max([r.get_id() for r in mol[0][ch.get_id()].get_residues()])
-            except:
-                continue
-
-        hng_content = generate_hng_file(pdb_path, all_hinges_data, selected_hinge_ids, chain_lengths)
+        chain_lengths = st.session_state.get("hinge_chain_lengths", {})
+        hng_content = generate_hng_file(
+            pdb_path,
+            all_hinges_data,
+            selected_hinge_ids,
+            chain_lengths,
+        )
         st.download_button(
             label="Download .HNG file",
             data=hng_content,
@@ -476,29 +668,48 @@ def page_hdanm():
     """)
     
     col1, col2 = st.columns([2, 1])
+    hdanm_result_keys = (
+        "hdanm_model",
+        "hdanm_eigenvalues",
+        "hdanm_eigenvectors",
+        "hdanm_fluctuations",
+        "hdanm_movie_generated",
+        "hdanm_movie_file",
+        "hdanm_movie_content",
+        "hdanm_movie_directory",
+        "hdanm_source_path",
+    )
     
     with col1:
         st.subheader("Input Settings")
         
         # File upload or PDB ID
         input_type = st.radio("Select input method:", ["Upload PDB", "PDB ID"], key="hdanm_input")
+        pdb_path = None
+        hng_path = None
         
         if input_type == "Upload PDB":
+            clear_session_keys(("hdanm_structure_download",))
             uploaded_file = st.file_uploader("Choose a PDB/CIF file", type=["pdb", "cif"], key="hdanm_file")
-            if uploaded_file:
-                pdb_path = uploaded_file.name
-                with tempfile.NamedTemporaryFile(delete=False, suffix=f".{input_type.lower()}") as f:
-                    f.write(uploaded_file.read())
-                    pdb_path = f.name
+            pdb_path = save_uploaded_file(
+                uploaded_file,
+                "hdanm_structure_upload",
+                hdanm_result_keys,
+            )
         else:
+            clear_upload_cache_if_present(
+                "hdanm_structure_upload",
+                hdanm_result_keys,
+            )
             pdb_id = st.text_input("Enter PDB ID (e.g., 1EXR):", value="1EXR", key="hdanm_pdb_id")
             pdb_path = pdb_id
         
         uploaded_hng_file = st.file_uploader("Upload .HNG file for hinge-based analysis", type=["hng"], key="hdanm_hng_file")
-        if uploaded_hng_file:
-            with tempfile.NamedTemporaryFile(delete=False, suffix=f".{input_type.lower()}") as f:
-                f.write(uploaded_hng_file.read())
-                hng_path = f.name
+        hng_path = save_uploaded_file(
+            uploaded_hng_file,
+            "hdanm_hng_upload",
+            hdanm_result_keys,
+        )
 
 
     
@@ -509,27 +720,32 @@ def page_hdanm():
         mass_type = st.selectbox("Mass Type:", ["Molecular Weight", "Unit", "Atomics Mass"])
     
     chain_id = st.text_input("Chain ID (leave empty for all):", value="", key="hdanm_chain")
+    hdanm_signature = (
+        input_type,
+        pdb_path,
+        hng_path,
+        chain_id,
+        cutoff,
+        power,
+        mass_type,
+    )
+    invalidate_results_on_input_change(
+        "hdanm_input_signature",
+        hdanm_signature,
+        hdanm_result_keys,
+    )
     
-    if st.button("Run hdANM Analysis", type="primary", width=True, use_container_width=True):
+    if st.button("Run hdANM Analysis", type="primary", width="stretch"):
+        clear_session_keys(hdanm_result_keys)
         try:
+            if not hng_path or not Path(hng_path).is_file():
+                raise ValueError("Upload an HNG file before running hdANM.")
             with st.spinner("Loading structure..."):
-                try:
-                    mol = molecule.load_structure(pdb_path)
-                except:
-                    st.info("Downloading structure from PDB...")
-                    try:
-                        if input_type == "PDB ID":
-                            molecule.download_structure(pdb_path, ftype='cif')
-                            mol = molecule.load_structure(f"{pdb_path}.cif")
-                        else:
-                            mol = molecule.load_structure(pdb_path + '.cif')
-                    except:
-                        try:
-                            molecule.download_structure(pdb_path)
-                            mol = molecule.load_structure(f"{pdb_path}.pdb")
-                        except Exception as e:
-                            st.error(f"Could not load structure: {str(e)}")
-                            return
+                mol, pdb_path = load_structure_input(
+                    input_type,
+                    pdb_path,
+                    "hdanm_structure_download",
+                )
             
             st.success("Structure loaded!")
             
@@ -564,16 +780,23 @@ def page_hdanm():
             
             st.success("Analysis complete!")
             
+            Model.calculate_fluctuations()
             st.session_state['hdanm_model'] = Model
             st.session_state['hdanm_eigenvalues'] = Model.get_eigenvalues()
             st.session_state['hdanm_eigenvectors'] = Model.get_RT_eigen_vectors()
-            Model.calculate_fluctuations()
             st.session_state['hdanm_fluctuations'] = Model.get_fluctuations()
+            st.session_state['hdanm_source_path'] = pdb_path
+        except ValueError as e:
+            st.error(f"Invalid hdANM input: {e}")
+            logger.warning("Invalid hdANM input: %s", e)
         except Exception as e:
             st.error(f"Error during hdANM analysis: {str(e)}")
             logger.exception("hdANM error")
 
     if 'hdanm_model' in st.session_state:
+        if st.session_state.get('hdanm_eigenvectors') is None:
+            st.session_state['hdanm_eigenvectors'] = st.session_state['hdanm_model'].get_RT_eigen_vectors()
+
         # Display eigenvalues
         st.subheader("Eigenvalue Spectrum")
         eigenvalues = st.session_state['hdanm_eigenvalues']
@@ -588,9 +811,17 @@ def page_hdanm():
             st.metric("Number of Modes", len(eigenvalues))
             st.metric("First Non-rigid Mode", "6" if len(eigenvalues) >= 6 else len(eigenvalues))
         with col3:
-            fluctuations = st.session_state['hdanm_fluctuations']
-            fluctuations = st.session_state['hdanm_fluctuations']/ max(st.session_state['hdanm_fluctuations'])
-            st.line_chart([ev.real for ev in fluctuations])
+            fluctuations = np.asarray(
+                st.session_state["hdanm_fluctuations"]
+            ).real
+            max_fluctuation = (
+                np.max(fluctuations) if fluctuations.size else 0
+            )
+            if np.isfinite(max_fluctuation) and max_fluctuation > 0:
+                normalized_fluctuations = fluctuations / max_fluctuation
+                st.line_chart(normalized_fluctuations)
+            else:
+                st.info("Fluctuations are zero; no normalized profile is available.")
 
         # Download options
         st.subheader("Download Results")
@@ -640,25 +871,42 @@ def page_hdanm():
         if(ca_to_aa is False):
             st.warning("Movie will not appear if the all atoms are not projected. Please download and visualize .cif file locally.")
         
+        movie_signature = (mode_num, n_frames, scale, projection, ca_to_aa)
+        invalidate_results_on_input_change(
+            "hdanm_movie_signature",
+            movie_signature,
+            (
+                "hdanm_movie_generated",
+                "hdanm_movie_file",
+                "hdanm_movie_content",
+            ),
+        )
+
         if st.button("Generate Movie"):
             st.session_state['hdanm_movie_generated'] = False
             try:
                 with st.spinner("Generating movie..."):
                     projection_map = {"Curvilinear": "curvilinear", "Linear": "linear"}
+                    movie_directory = get_session_temporary_directory(
+                        "hdanm_movie_directory"
+                    )
+                    movie_path = movie_directory / f"mode_{int(mode_num)}.cif"
                     st.session_state['hdanm_model'].calculate_movie(
                         mode_num,
                         n=n_frames,
                         scale=scale,
                         extrapolation=projection_map[projection],
-                        ca_to_aa=ca_to_aa
+                        ca_to_aa=ca_to_aa,
+                        output_filename=str(movie_path),
                     )
                 
                 st.success(f"Movie generated for mode {mode_num}!")
 
-                st.session_state['hdanm_movie_file'] = f"{mode_num}.cif"
+                st.session_state['hdanm_movie_file'] = str(movie_path)
                 st.session_state['hdanm_movie_generated'] = True
             except Exception as e:
                 st.error(f"Error generating movie: {str(e)}")
+                logger.exception("hdANM movie generation failed")
 
         if 'hdanm_movie_generated' in st.session_state and st.session_state['hdanm_movie_generated']:
                 st.subheader("3D Structure Visualization")
@@ -676,9 +924,180 @@ def page_hdanm():
                     st.download_button(
                         label="Download Movie (CIF)",
                         data=st.session_state['hdanm_movie_content'],
-                        file_name=st.session_state['hdanm_movie_file'],
+                        file_name=Path(st.session_state['hdanm_movie_file']).name,
                         mime="text/plain"
                     )
+
+def render_packing_entropy_results(
+    results,
+    probe_size,
+    onsphere_points,
+    source_name="packing_entropy",
+):
+    if not results:
+        st.warning("No results obtained. Check your parameters.")
+        return
+
+    st.subheader("Packing Entropy Results")
+    st.dataframe(results, width="stretch")
+
+    results_df = pd.DataFrame(results)
+    safe_source_name = "".join(
+        character
+        for character in str(source_name)
+        if character.isalnum() or character in ("-", "_")
+    ) or "packing_entropy"
+    st.download_button(
+        "Download results (CSV)",
+        data=results_df.to_csv(index=False).encode("utf-8"),
+        file_name=f"{safe_source_name}_packing_entropy.csv",
+        mime="text/csv",
+    )
+    results_df["Packing_Entropy"] = pd.to_numeric(
+        results_df["Packing_Entropy"],
+        errors="coerce",
+    )
+    residue_df = results_df[
+        results_df["Residue_ID"].notna()
+        & results_df["Packing_Entropy"].notna()
+        & np.isfinite(results_df["Packing_Entropy"])
+        & ~results_df["Chain"].isin(["TOTAL", "NORMALIZED"])
+    ].copy()
+    residue_df["Residue_ID"] = pd.to_numeric(
+        residue_df["Residue_ID"],
+        errors="coerce",
+    )
+    residue_df = residue_df.dropna(subset=["Residue_ID"])
+
+    if residue_df.empty:
+        st.warning("No residue-level entropy values are available to plot.")
+        return
+
+    frame_options = sorted(residue_df["Frame"].dropna().unique().tolist(), key=str)
+    selected_frame = st.selectbox(
+        "Frame for residue plots",
+        frame_options,
+        key="entropy_plot_frame",
+    )
+    frame_data = residue_df[residue_df["Frame"] == selected_frame].copy()
+    frame_summary = results_df[results_df["Frame"] == selected_frame]
+    total_entropy = frame_summary.loc[
+        frame_summary["Chain"] == "TOTAL",
+        "Packing_Entropy",
+    ]
+    normalized_entropy = frame_summary.loc[
+        frame_summary["Chain"] == "NORMALIZED",
+        "Packing_Entropy",
+    ]
+
+    metric_cols = st.columns(3)
+    metric_cols[0].metric(
+        "Total packing entropy",
+        f"{total_entropy.iloc[0]:.2f}" if not total_entropy.empty else "N/A",
+    )
+    metric_cols[1].metric(
+        "Normalized entropy (3N-6)",
+        f"{normalized_entropy.iloc[0]:.4f}" if not normalized_entropy.empty else "N/A",
+    )
+    metric_cols[2].metric("Residues plotted", len(frame_data))
+    st.caption(
+        f"Probe radius: {probe_size:.1f} Å · "
+        f"Surface points per atom: {onsphere_points}"
+    )
+
+    profile_col, distribution_col = st.columns(2)
+    with profile_col:
+        st.markdown("#### Residue entropy profile")
+        profile = alt.Chart(frame_data).mark_line(point=True).encode(
+            x=alt.X("Residue_ID:Q", title="Residue ID"),
+            y=alt.Y("Packing_Entropy:Q", title="Packing entropy"),
+            color=alt.Color("Chain:N", title="Chain"),
+            tooltip=[
+                alt.Tooltip("Chain:N"),
+                alt.Tooltip("Residue_Name:N", title="Residue"),
+                alt.Tooltip("Residue_ID:Q", title="Residue ID"),
+                alt.Tooltip("Packing_Entropy:Q", format=".3f"),
+            ],
+        ).interactive()
+        st.altair_chart(profile, width="stretch")
+
+    with distribution_col:
+        st.markdown("#### Entropy distribution by chain")
+        distribution = alt.Chart(frame_data).mark_boxplot(
+            extent="min-max",
+        ).encode(
+            x=alt.X("Chain:N", title="Chain"),
+            y=alt.Y("Packing_Entropy:Q", title="Packing entropy"),
+            color=alt.Color("Chain:N", legend=None),
+        )
+        st.altair_chart(distribution, width="stretch")
+
+    st.markdown("#### Highest-entropy residues")
+    with st.expander("Exclude amino acids from this plot"):
+        exclusion_columns = st.columns(4)
+        excluded_amino_acids = {
+            code
+            for index, (code, name) in enumerate(standard_amino_acids)
+            if exclusion_columns[index % len(exclusion_columns)].checkbox(
+                "{} - {}".format(code, name),
+                key="packing_entropy_exclude_{}".format(code),
+            )
+        }
+
+    eligible_residues = frame_data[
+        ~frame_data["Residue_Name"].str.upper().isin(excluded_amino_acids)
+    ]
+    top_residues = eligible_residues.nlargest(15, "Packing_Entropy").copy()
+    if top_residues.empty:
+        st.info("No residues remain in the plot after applying the exclusions.")
+    else:
+        top_residues["Residue"] = top_residues.apply(
+            lambda row: "{}:{}{}".format(
+                row["Chain"],
+                row["Residue_Name"],
+                int(row["Residue_ID"]),
+            ),
+            axis=1,
+        )
+        top_chart = alt.Chart(top_residues).mark_bar().encode(
+            x=alt.X("Packing_Entropy:Q", title="Packing entropy"),
+            y=alt.Y(
+                "Residue:N",
+                sort=top_residues["Residue"].tolist(),
+                title="Chain: residue",
+            ),
+            color=alt.Color("Chain:N", title="Chain"),
+            tooltip=[
+                alt.Tooltip("Residue:N"),
+                alt.Tooltip("Packing_Entropy:Q", format=".3f"),
+            ],
+        )
+        st.altair_chart(top_chart, width="stretch")
+
+    if residue_df["Frame"].nunique() > 1:
+        st.markdown("#### Packing entropy across frames")
+        heatmap = alt.Chart(residue_df).mark_rect().encode(
+            x=alt.X("Residue_ID:O", title="Residue ID"),
+            y=alt.Y("Frame:O", title="Frame"),
+            color=alt.Color(
+                "Packing_Entropy:Q",
+                title="Packing entropy",
+                scale=alt.Scale(scheme="viridis"),
+            ),
+            tooltip=[
+                alt.Tooltip("Chain:N"),
+                alt.Tooltip("Frame:O"),
+                alt.Tooltip("Residue_Name:N", title="Residue"),
+                alt.Tooltip("Residue_ID:Q", title="Residue ID"),
+                alt.Tooltip("Packing_Entropy:Q", format=".3f"),
+            ],
+        ).properties(
+            height=min(600, max(180, 24 * residue_df["Frame"].nunique())),
+        ).facet(
+            column=alt.Column("Chain:N", title="Chain"),
+        )
+        st.altair_chart(heatmap, width="stretch")
+
 
 def page_packing_entropy():
     """Voronoi Packing Entropy page"""
@@ -696,18 +1115,27 @@ def page_packing_entropy():
         
         # File upload or PDB ID
         input_type = st.radio("Select input method:", ["Upload PDB", "PDB ID"], key="entropy_input")
+        pdb_path = None
         
         if input_type == "Upload PDB":
+            clear_session_keys(("entropy_structure_download",))
             uploaded_file = st.file_uploader("Choose a PDB/CIF file", type=["pdb", "cif"], key="entropy_file")
-            if uploaded_file:
-                pdb_path = uploaded_file.name
-                
-                extension = os.path.splitext(uploaded_file.name)[1].lower()
-                with tempfile.NamedTemporaryFile(delete=False, suffix=f"{extension.lower()}") as f:
-                    f.write(uploaded_file.read())
-                    pdb_path = f.name
-                    
+            pdb_path = save_uploaded_file(
+                uploaded_file,
+                "entropy_structure_upload",
+                (
+                    "packing_entropy_results",
+                    "packing_entropy_source_name",
+                ),
+            )
         else:
+            clear_upload_cache_if_present(
+                "entropy_structure_upload",
+                (
+                    "packing_entropy_results",
+                    "packing_entropy_source_name",
+                ),
+            )
             pdb_id = st.text_input("Enter PDB ID (e.g., 1EXR):", value="1EXR", key="entropy_pdb_id")
             pdb_path = pdb_id
     
@@ -717,62 +1145,84 @@ def page_packing_entropy():
         onsphere_points = st.number_input("On-Sphere Points:", min_value=10, max_value=100, value=30, step=5)
     
     chain_ids_input = st.text_input("Chain IDs (comma-separated, leave empty for all):", value="")
+    entropy_result_keys = (
+        "packing_entropy_results",
+        "packing_entropy_source_name",
+        "packing_entropy_probe_size",
+        "packing_entropy_onsphere_points",
+    )
+    invalidate_results_on_input_change(
+        "packing_entropy_input_signature",
+        (input_type, pdb_path, chain_ids_input, probe_size, onsphere_points),
+        entropy_result_keys,
+    )
     
-    if st.button("Calculate Packing Entropy", type="primary", use_container_width=True):
+    if st.button("Calculate Packing Entropy", type="primary", width="stretch"):
+        clear_session_keys(entropy_result_keys)
         try:
-            if( os.path.splitext(pdb_path)[-1] == '' ):
-                pdb_path = pdb_path + '.cif'
-            else:
-                pdb_path = pdb_path
-            
             with st.spinner("Loading structure..."):
-                try:
-                    
-                    if(os.path.splitext(pdb_path)[-1] == '.cif'):
-                        mol = molecule.load_cif(pdb_path)
-                    elif(os.path.splitext(pdb_path)[-1] == '.pdb'):
-                        mol = molecule.load_pdb(pdb_path)
-                    
-                except:
-                    st.info("Downloading structure from PDB...")
-                    try:
-                        pdb_id = os.path.splitext(os.path.basename(pdb_path))[0]
-                        molecule.download_structure(pdb_id, ftype='cif')
-                        mol = molecule.load_structure(pdb_id + '.cif')
-                    except:
-                        st.warning("Could not load CIF file, trying PDB format...")
+                mol, pdb_path = load_structure_input(
+                    input_type,
+                    pdb_path,
+                    "entropy_structure_download",
+                )
             
             st.success("Structure loaded!")
             
             # Parse chain IDs
             chains = None
             if chain_ids_input.strip():
-                chains = [c.strip() for c in chain_ids_input.split(",")]
+                chains = [
+                    chain.strip()
+                    for chain in chain_ids_input.split(",")
+                    if chain.strip()
+                ]
+                available_chains = {
+                    chain.get_id() for chain in mol[0].get_chains()
+                }
+                unknown_chains = sorted(set(chains) - available_chains)
+                if unknown_chains:
+                    raise ValueError(
+                        "Unknown chain ID(s): {}".format(", ".join(unknown_chains))
+                    )
             
             with st.spinner("Computing packing entropy..."):
                 results = []
                 
                 for frame in mol:
                     try:
+                        frame_atoms = list(frame.get_atoms())
+                        selected_atoms = [
+                            atom
+                            for atom in frame_atoms
+                            if chains is None
+                            or atom.get_parent().get_parent().get_id() in chains
+                        ]
+                        if len(selected_atoms) < 3:
+                            raise ValueError(
+                                "At least three atoms are required for entropy calculation."
+                            )
+
                         result = PackingEntropy(
-                            frame.get_atoms(),
+                            frame_atoms,
                             chains=chains,
                             probe_size=probe_size,
                             onspherepoints=onsphere_points
                         )
                         
                         for residue in frame.get_residues():
-                            try:
-                                entropy = residue.get_entropy('PackingEntropy')
+                            residue_chain = residue.get_parent().get_id()
+                            if chains is not None and residue_chain not in chains:
+                                continue
+                            entropy = residue.get_entropy("PackingEntropy")
+                            if entropy is not None and np.isfinite(entropy):
                                 results.append({
                                     'Frame': frame.get_id(),
-                                    'Chain': residue.get_parent().get_id(),
+                                    'Chain': residue_chain,
                                     'Residue_ID': residue.get_id(),
                                     'Residue_Name': residue.get_name(),
                                     'Packing_Entropy': entropy
                                 })
-                            except:
-                                pass
                         
                         # Add frame totals
                         results.append({
@@ -783,7 +1233,10 @@ def page_packing_entropy():
                             'Packing_Entropy': result.get_total_entropy()
                         })
                         
-                        normalized = result.get_total_entropy() / (3 * len([a for a in frame.get_atoms()]) - 6)
+                        normalization_factor = 3 * len(selected_atoms) - 6
+                        normalized = (
+                            result.get_total_entropy() / normalization_factor
+                        )
                         results.append({
                             'Frame': frame.get_id(),
                             'Chain': 'NORMALIZED',
@@ -792,28 +1245,37 @@ def page_packing_entropy():
                             'Packing_Entropy': normalized
                         })
                     except Exception as e:
-                        st.warning(f"Error processing frame: {str(e)}")
+                        logger.warning(
+                            "Packing entropy failed for frame %s: %s",
+                            frame.get_id(),
+                            e,
+                            exc_info=True,
+                        )
+                        st.warning(f"Could not process frame {frame.get_id()}: {e}")
                         continue
             
+            if not results:
+                st.warning("No packing entropy results were produced.")
+                return
             st.success("Calculation complete!")
-            
-            # Display results
-            if results:
-                st.subheader("Packing Entropy Results")
-                st.dataframe(results, use_container_width=True)
-                
-                # Download results
-                csv_content = "Frame,Chain,Residue_ID,Residue_Name,Packing_Entropy\n"
-                for r in results:
-                    csv_content += f"{r['Frame']},{r['Chain']},{r['Residue_ID']},{r['Residue_Name']},{r['Packing_Entropy']}\n"
-                
-                
-            else:
-                st.warning("No results obtained. Check your parameters.")
-        
+            st.session_state["packing_entropy_results"] = results
+            st.session_state["packing_entropy_probe_size"] = probe_size
+            st.session_state["packing_entropy_onsphere_points"] = onsphere_points
+            st.session_state["packing_entropy_source_name"] = Path(pdb_path).stem
+        except ValueError as e:
+            st.error(f"Invalid packing entropy input: {e}")
+            logger.warning("Invalid packing entropy input: %s", e)
         except Exception as e:
             st.error(f"Error during calculation: {str(e)}")
             logger.exception("Packing entropy error")
+
+    if "packing_entropy_results" in st.session_state:
+        render_packing_entropy_results(
+            st.session_state["packing_entropy_results"],
+            st.session_state["packing_entropy_probe_size"],
+            st.session_state["packing_entropy_onsphere_points"],
+            st.session_state["packing_entropy_source_name"],
+        )
 
 def main():
     """Main application"""

@@ -45,7 +45,7 @@ from .. import molecule, Atom, Model, Protein
 from ..constants import amino_acid_molecular_weight
 from ..constants import atomic_weight
 from ..utilities import load_hinge
-from typing import List
+from typing import List, Optional
 
 import numpy
 import itertools
@@ -509,7 +509,7 @@ class hdANM:
 
                 self.crosscorrelation_matrix[i][j] = trace_H_inv_ij / numpy.sqrt( trace_H_inv_ii*trace_H_inv_jj )
 
-    def calculate_movie(self, mode_number: int, scale: float=1.5, n: int=20, extrapolation: str="curvilinear", ftype: str='cif', ca_to_aa: bool=False) -> bool:
+    def calculate_movie(self, mode_number: int, scale: float=1.5, n: int=20, extrapolation: str="curvilinear", ftype: str='cif', ca_to_aa: bool=False, output_filename: Optional[str]=None) -> bool:
         """This function generates the dynamic 3D projection of the normal modes obtained using hd-ANM. The 3D projection can be linearly extrapolated or curvilinearly extrapolated depending on the choices. The first frame is the original structure and the projection progresses in positive (+) direction, returning to original structure and then in negative direction (-) again returning to the original structure.
 
         Args:
@@ -519,6 +519,7 @@ class hdANM:
             extrapolation (linear/curvilinear)  : Extrapolation method                                                   Defaults to "curvilinear"
             ftype (string)                      : Extension of the output file (.cif / .pdb)
             ca_to_aa (boolean)                  : If only single atom type is used (often C-alpha atom only), enabling extrapolates the C-alpha motion to all the atoms. (Default: False)
+            output_filename (str, optional)     : Output path. Defaults to '<mode_number>.<ftype>'.
 
         Note:
             - Scale and n parameters should be redesigned.
@@ -527,6 +528,8 @@ class hdANM:
         Returns:
             True if successful; false otherwise.
         """
+
+        output_filename = output_filename or str(mode_number) + "." + ftype
 
         if(ca_to_aa):
             if(len(list(set([i.get_name() for i in self.atoms]))) > 1 ): logging.warning('Multiple atom types were detected, but the "ca_to_aa" option is still "True." If the model is not coarse-grained, consider making it "False." See the function description for more details.')
@@ -586,7 +589,7 @@ class hdANM:
             Annotations = self.atoms[0].get_parent().get_parent().get_parent().get_parent().get_data()
             prot = Protein(str(mode_number), ModelsOfTheProtein)
             prot.set_data(Annotations)
-            prot.write_structure( str(mode_number)+'.'+ftype )
+            prot.write_structure(output_filename)
             
 
         elif(extrapolation=="curvilinear"):
@@ -666,6 +669,6 @@ class hdANM:
             Annotations = self.atoms[0].get_parent().get_parent().get_parent().get_parent().get_data()
             prot = Protein(str(mode_number), ModelsOfTheProtein)
             prot.set_data(Annotations)
-            prot.write_structure( str(mode_number)+'.'+ftype )
+            prot.write_structure(output_filename)
             
         return True

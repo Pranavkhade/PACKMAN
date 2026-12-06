@@ -1,11 +1,12 @@
 from ... import molecule
 from ...anm import ANM, hdANM
 
-from os import remove as rm
-
 import unittest
 import numpy
 import logging
+import os
+import tempfile
+from pathlib import Path
 
 class Test_ANM(unittest.TestCase):
 
@@ -35,10 +36,44 @@ class Test_ANM(unittest.TestCase):
         self.assertEqual(len(self.Model.get_fluctuations()), len(self.calpha))
         self.assertTrue(numpy.isfinite(self.Model.get_fluctuations()).all())
 
-        self.assertTrue( self.Model.calculate_movie(6,scale=2,n=10) )
-        self.assertTrue( self.Model.calculate_movie(6,scale=2,n=10, ftype='pdb') )
-        rm('6.cif')
-        rm('6.pdb')
+        original_directory = os.getcwd()
+        with tempfile.TemporaryDirectory() as output_directory:
+            try:
+                os.chdir(output_directory)
+                self.assertTrue(self.Model.calculate_movie(6, scale=2, n=10))
+                self.assertTrue(Path("6.cif").is_file())
+                generated_movie = molecule.load_cif("6.cif")
+                with tempfile.TemporaryDirectory(
+                    prefix="packman_movie_frames_"
+                ) as frame_directory:
+                    for frame_number, model in enumerate(
+                        next(generated_movie.get_models())
+                    ):
+                        frame = molecule.Protein(str(frame_number), [model])
+                        frame_path = Path(frame_directory) / (
+                            f"frame_{frame_number}.pdb"
+                        )
+                        frame.write_pdb(str(frame_path))
+                        with frame_path.open() as frame_file:
+                            self.assertIn("ATOM", frame_file.read())
+
+                self.assertTrue(
+                    self.Model.calculate_movie(6, scale=2, n=10, ftype="pdb")
+                )
+                self.assertTrue(Path("6.pdb").is_file())
+
+                custom_output_path = Path(output_directory) / "custom_movie.cif"
+                self.assertTrue(
+                    self.Model.calculate_movie(
+                        6,
+                        scale=2,
+                        n=10,
+                        output_filename=str(custom_output_path),
+                    )
+                )
+                self.assertTrue(custom_output_path.is_file())
+            finally:
+                os.chdir(original_directory)
 
         self.assertIsNotNone( self.Model.get_hessian_pseudoinverse() )
         self.assertIsNotNone( self.Model.get_RT_eigen_vectors() )

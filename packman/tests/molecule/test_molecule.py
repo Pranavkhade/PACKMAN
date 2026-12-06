@@ -2,10 +2,10 @@ from ... import molecule
 import unittest
 import numpy
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from collections import Counter
 
 import logging
-from os import remove as rm
 
 DATA_DIR = Path(__file__).resolve().parents[1] / 'data'
 
@@ -151,6 +151,17 @@ class Test_Molecule(unittest.TestCase):
 
     def test_load_pdb(self):
         self.assertTrue( molecule.load_structure('packman/tests/data/1prw.pdb', ftype='pdb') )
+
+    def test_load_cif_with_dotted_parent_directory(self):
+        with TemporaryDirectory() as temp_dir:
+            dotted_dir = Path(temp_dir) / 'project.v1'
+            dotted_dir.mkdir()
+            cif_path = dotted_dir / '1exr.cif'
+            cif_path.write_bytes((DATA_DIR / '1exr.cif').read_bytes())
+
+            structure = molecule.load_structure(str(cif_path))
+
+        self.assertIsInstance(structure, molecule.Protein)
     
     def test_pdb_fixture_matches_expected_output(self):
         for filename, expected in PDB_EXPECTED_OUTPUTS.items():
@@ -353,13 +364,28 @@ class Test_Molecule(unittest.TestCase):
         self.assertIsInstance( self.mol, molecule.Protein )
 
         #Write Methods
-        self.assertTrue( self.mol.write_structure( 'test.cif', ftype='cif') )
-        self.assertTrue( self.mol.write_structure( 'test.pdb', ftype='pdb') )
-        with self.assertRaises(Exception) as file_format_problem:
-            self.assertTrue( self.mol.write_structure( 'test', ftype='random') )
-        self.assertTrue( 'Please provide appropriate "ftype" argument. (cif/pdb).' in str(file_format_problem.exception) )
-        rm( 'test.cif' )
-        rm( 'test.pdb' )
+        with TemporaryDirectory() as output_directory:
+            cif_path = Path(output_directory) / 'test.cif'
+            pdb_path = Path(output_directory) / 'test.pdb'
+            self.assertTrue( self.mol.write_structure( str(cif_path), ftype='cif') )
+            self.assertTrue( self.mol.write_structure( str(pdb_path), ftype='pdb') )
+            self.assertTrue(cif_path.is_file())
+            self.assertTrue(pdb_path.is_file())
+
+            frame_path = Path(output_directory) / 'frame_0.pdb'
+            frame = molecule.Protein('0', [self.mol[0]])
+            self.assertTrue(frame.write_pdb(str(frame_path)))
+            with frame_path.open() as frame_file:
+                self.assertIn('ATOM', frame_file.read())
+
+            with self.assertRaises(Exception) as file_format_problem:
+                self.assertTrue(
+                    self.mol.write_structure(
+                        str(Path(output_directory) / 'test.random'),
+                        ftype='random',
+                    )
+                )
+            self.assertTrue( 'Please provide appropriate "ftype" argument. (cif/pdb).' in str(file_format_problem.exception) )
 
         self.assertNotEqual( len([i for i in self.mol]) , 0 )
         self.assertNotEqual( len( [i for i in self.mol.get_sequence()] ), 0 )
